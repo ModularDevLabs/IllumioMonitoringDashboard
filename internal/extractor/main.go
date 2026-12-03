@@ -2609,6 +2609,12 @@ func buildIncludeGroups(raw string, labelMap, labelKeyMap, ipListMap, lgMap, ugM
 		groups = append(groups, ipGroup)
 	}
 
+	// Explorer represents an unrestricted endpoint as one empty include
+	// group ([[]]). This applies independently to sources and destinations,
+	// including when the only constraints on that side are exclusions.
+	if len(groups) == 0 && len(warnings) == 0 {
+		return [][]illumio.LabelRef{{}}, nil
+	}
 	return groups, warnings
 }
 
@@ -3182,40 +3188,30 @@ func runExtraction(ctx context.Context, cfg Config) {
 
 	serviceFilter, serviceWarnings, serviceExclusionWarnings := buildServiceFilter(cfg.Services, cfg.ExcludeServices, serviceMap)
 	req := illumio.AsyncQueryRequest{
-		Sources: illumio.IncludeExclude{
-			Include: [][]illumio.LabelRef{},
-			Exclude: []illumio.LabelRef{},
-		},
-		Destinations: illumio.IncludeExclude{
-			Include: [][]illumio.LabelRef{},
-			Exclude: []illumio.LabelRef{},
-		},
 		Services:        serviceFilter,
 		PolicyDecisions: policyDecisionsForScope(cfg.TrafficScope),
 	}
-	for _, entry := range serviceWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown service filter '%s'", entry))
+	var unresolved []string
+	recordUnknown := func(field string, tokens []string) {
+		if len(tokens) > 0 {
+			unresolved = append(unresolved, field+": "+strings.Join(tokens, ", "))
+		}
 	}
-	for _, entry := range serviceExclusionWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown service exclusion '%s'", entry))
+	endpoint := func(side, include, exclude string) illumio.IncludeExclude {
+		groups, unknownIncludes := buildIncludeGroups(include, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
+		refs, unknownExcludes := buildExcludeRefs(exclude, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
+		recordUnknown(side, unknownIncludes)
+		recordUnknown(side+" exclusions", unknownExcludes)
+		return illumio.IncludeExclude{Include: groups, Exclude: refs}
 	}
-
-	var selectorWarnings []string
-	req.Sources.Include, selectorWarnings = buildIncludeGroups(cfg.SrcLabels, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown source selector '%s'", warning))
-	}
-	req.Destinations.Include, selectorWarnings = buildIncludeGroups(cfg.DstLabels, labelMap, labelKeyMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown destination selector '%s'", warning))
-	}
-	req.Sources.Exclude, selectorWarnings = buildExcludeRefs(cfg.ExcludeSrc, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown source exclusion '%s'", warning))
-	}
-	req.Destinations.Exclude, selectorWarnings = buildExcludeRefs(cfg.ExcludeDst, labelMap, ipListMap, lgMap, ugMap, vsMap, vsvrMap)
-	for _, warning := range selectorWarnings {
-		addLog(fmt.Sprintf("Warning: skipped unknown destination exclusion '%s'", warning))
+	req.Sources = endpoint("Sources", cfg.SrcLabels, cfg.ExcludeSrc)
+	req.Destinations = endpoint("Destinations", cfg.DstLabels, cfg.ExcludeDst)
+	recordUnknown("Services", serviceWarnings)
+	recordUnknown("Service exclusions", serviceExclusionWarnings)
+	if len(unresolved) != 0 {
+		addLog("Error: unrecognized traffic filters (" + strings.Join(unresolved, "; ") + "). No traffic query was sent. Reload policy objects or correct the filters and try again.")
+		markRunFinished("", false)
+		return
 	}
 
 	type FlowKey struct {
