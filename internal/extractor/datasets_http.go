@@ -75,6 +75,11 @@ func handleDatasetLoad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state.Mu.Lock()
+	if state.CancelFunc != nil {
+		state.Mu.Unlock()
+		writeJSONError(w, http.StatusConflict, activeExtractionAnalysisMessage)
+		return
+	}
 	state.LastSummary = append([]PortProtocolSummary(nil), dataset.Summary...)
 	state.LastInsights = dataset.Insights
 	state.AnalysisRevision = newAnalysisRevision()
@@ -87,6 +92,9 @@ func handleDatasetLoad(w http.ResponseWriter, r *http.Request) {
 	state.IsCancelled = false
 	state.IsPartial = dataset.Coverage.Partial
 	state.FailedChunks = 0
+	state.RequestedChunks = 0
+	state.CompletedChunks = 0
+	state.WindowProgress = extractionWindowProgress{}
 	state.RunError = ""
 	state.Mu.Unlock()
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "dataset": dataset})

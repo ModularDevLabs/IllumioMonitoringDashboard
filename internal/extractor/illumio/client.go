@@ -3,6 +3,7 @@ package illumio
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,24 @@ var (
 	// ErrQueryResultTruncated identifies a completed async query whose result was
 	// capped by the PCE's maximum-row limit.
 	ErrQueryResultTruncated = errors.New("PCE query result truncated")
+	// ErrUnusableQueryResponse means the PCE acknowledged a create request
+	// without identifying a usable job. Do not repeat the POST for this window:
+	// a job may already have been created.
+	ErrUnusableQueryResponse = errors.New("unusable PCE query creation response")
 )
+
+// TruncatedQueryError carries the PCE's reported counts, not estimates. Rows
+// returned alongside this error must never be treated as complete coverage.
+type TruncatedQueryError struct {
+	Matches, Available, Limit int
+	Retained                  bool
+}
+
+func (e *TruncatedQueryError) Error() string {
+	return fmt.Sprintf("PCE query matched %d rows, exceeding the %d-row maximum (PCE reported %d available): %s", e.Matches, e.Limit, e.Available, ErrQueryResultTruncated)
+}
+
+func (e *TruncatedQueryError) Unwrap() error { return ErrQueryResultTruncated }
 
 func responseTooLargeError() error {
 	return fmt.Errorf("PCE response exceeded %d MiB limit: %w", maxResponseBodySize>>20, ErrResponseTooLarge)
@@ -55,6 +73,7 @@ type Client struct {
 	Mu            sync.Mutex
 	CooldownUntil time.Time
 	RateLimit     chan bool
+	trafficStats  trafficQueryCounters
 }
 
 func NewClient(pceUrl, orgId, apiKey, apiSecret string) *Client {
@@ -133,22 +152,17 @@ func (c *Client) buildURL(path string) (string, error) {
 }
 
 func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Client, respectCooldown bool, method, path string, body interface{}, extraHeaders map[string]string) (*http.Response, error) {
-	if respectCooldown {
-		// Global Rate Limit Cool-down
+	for respectCooldown {
+		// Another worker may extend the shared cooldown while we are asleep.
 		c.Mu.Lock()
 		cooldownUntil := c.CooldownUntil
 		c.Mu.Unlock()
-		if !cooldownUntil.IsZero() {
-			wait := time.Until(cooldownUntil)
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			}
+		wait := time.Until(cooldownUntil)
+		if wait <= 0 {
+			break
+		}
+		if err := waitForTraffic(ctx, wait); err != nil {
+			return nil, err
 		}
 	}
 
@@ -184,6 +198,9 @@ func (c *Client) openResponseWithClient(ctx context.Context, httpClient *http.Cl
 	if err != nil {
 		return nil, err
 	}
+	if respectCooldown {
+		c.observeRetryAfter(resp, time.Now())
+	}
 	return resp, nil
 }
 
@@ -210,9 +227,6 @@ func (c *Client) requestWithHeaders(ctx context.Context, method, path string, bo
 	}
 
 	if resp.StatusCode == 429 {
-		c.Mu.Lock()
-		c.CooldownUntil = time.Now().Add(60 * time.Second)
-		c.Mu.Unlock()
 		return data, 429, resp.Header.Clone(), fmt.Errorf("rate limit hit")
 	}
 
@@ -431,6 +445,11 @@ func formatTrafficDownloadCounts(bytesRead int64, rowsDecoded int) string {
 
 func (t *trafficDownloadTracker) Read(buffer []byte) (int, error) {
 	read, err := t.reader.Read(buffer)
+	if err != nil && err != io.EOF {
+		// Distinguish a broken response stream (including HTTP/2 resets) from
+		// a decoder rejecting a well-delivered but malformed result.
+		err = &trafficBodyReadError{err}
+	}
 	t.bytesRead += int64(read)
 	if t.logFn != nil && (t.bytesRead-t.lastLoggedBytes >= trafficDownloadHeartbeatBytes || time.Since(t.lastLoggedAt) >= trafficDownloadHeartbeatPeriod) {
 		t.logFn(fmt.Sprintf("PCE query result download progress: %s.", formatTrafficDownloadCounts(t.bytesRead, t.rowsDecoded)))
@@ -455,7 +474,7 @@ func (t *trafficDownloadTracker) finish(err error) {
 	t.logFn(fmt.Sprintf("PCE query result download complete: %s.", formatTrafficDownloadCounts(t.bytesRead, t.rowsDecoded)))
 }
 
-func decodeTrafficFlowResponse(body *trafficDownloadTracker, blockedOnly bool) ([]TrafficFlow, error) {
+func decodeTrafficFlowResponse(body *trafficDownloadTracker, blockedOnly bool, availableHint ...int) ([]TrafficFlow, error) {
 	decoder := json.NewDecoder(body)
 	decodeError := func(err error) error {
 		return fmt.Errorf("decode PCE query result: %w", err)
@@ -471,14 +490,17 @@ func decodeTrafficFlowResponse(body *trafficDownloadTracker, blockedOnly bool) (
 	}
 
 	flows := make([]TrafficFlow, 0)
+	var row json.RawMessage // Reuse the row buffer, never the decoded labels or string fields.
 	for rowIndex := 1; decoder.More(); rowIndex++ {
-		var row map[string]interface{}
 		if err := decoder.Decode(&row); err != nil {
 			return nil, decodeError(err)
 		}
-		flow, err := parseTrafficFlowRow(row, rowIndex, blockedOnly)
+		flow, err := decodeTrafficRow(row, rowIndex, blockedOnly)
 		if err != nil {
 			return nil, err
+		}
+		if rowIndex == 1 {
+			flows = make([]TrafficFlow, 0, trafficInitialCapacity(availableHint))
 		}
 		flows = append(flows, flow)
 		body.rowDecoded()
@@ -504,7 +526,7 @@ func decodeTrafficFlowResponse(body *trafficDownloadTracker, blockedOnly bool) (
 	return flows, nil
 }
 
-func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedOnly bool, logFn func(string)) ([]TrafficFlow, int, error) {
+func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedOnly bool, logFn func(string), availableHint ...int) ([]TrafficFlow, int, error) {
 	// Traffic downloads intentionally do not use maxResponseBodySize. They can
 	// legitimately exceed the control-response limit and are decoded one row at
 	// a time so the raw response and a second full row collection are never held.
@@ -524,9 +546,6 @@ func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedO
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		c.Mu.Lock()
-		c.CooldownUntil = time.Now().Add(60 * time.Second)
-		c.Mu.Unlock()
 		if logFn != nil {
 			logFn(fmt.Sprintf("PCE query result download failed: %s error=rate limit hit.", formatTrafficDownloadCounts(0, 0)))
 		}
@@ -539,7 +558,7 @@ func (c *Client) downloadTrafficFlows(ctx context.Context, path string, blockedO
 		return nil, resp.StatusCode, nil
 	}
 	tracker := newTrafficDownloadTracker(resp.Body, logFn)
-	flows, err := decodeTrafficFlowResponse(tracker, blockedOnly)
+	flows, err := decodeTrafficFlowResponse(tracker, blockedOnly, availableHint...)
 	tracker.finish(err)
 	return flows, resp.StatusCode, err
 }
@@ -633,23 +652,24 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 	if len(req.PolicyDecisions) == 1 && strings.EqualFold(req.PolicyDecisions[0], "blocked") {
 		queryPrefix = "BT"
 	}
-	req.QueryName = fmt.Sprintf("%s_%s_%d", queryPrefix, req.StartDate[:10], time.Now().UnixNano()%1000)
+	req.QueryName = fmt.Sprintf("%s_%s_%s", queryPrefix, req.StartDate[:10], rand.Text())
 
 	// 1. Create
 	var queryUUID string
 	for attempt := 1; attempt <= maxCreateAttempts; attempt++ {
-		data, code, err := c.request(ctx, "POST", "traffic_flows/async_queries", req)
-		if err == nil && (code == 201 || code == 202) {
-			var status AsyncQueryStatus
-			if err := json.Unmarshal(data, &status); err != nil {
-				return nil, fmt.Errorf("decode PCE query creation response: %w", err)
+		data, code, headers, err := c.requestWithHeaders(ctx, "POST", "traffic_flows/async_queries", req, nil)
+		if code >= 200 && code < 300 {
+			if code != http.StatusOK && code != http.StatusCreated && code != http.StatusAccepted {
+				return nil, fmt.Errorf("%w: unexpected HTTP %d on query submission; not resubmitting this window", ErrUnusableQueryResponse, code)
 			}
-			parts := strings.Split(status.Href, "/")
-			if len(parts) > 0 && parts[len(parts)-1] != "" {
-				queryUUID = parts[len(parts)-1]
-				break
+			if err != nil {
+				return nil, fmt.Errorf("%w (HTTP %d): %w", ErrUnusableQueryResponse, code, err)
 			}
-			return nil, fmt.Errorf("PCE query creation response did not contain a query identifier")
+			queryUUID, err = c.createdTrafficQueryID(data, headers.Get("Location"), req.QueryName)
+			if err != nil {
+				return nil, fmt.Errorf("%w (HTTP %d): %v; not resubmitting this window", ErrUnusableQueryResponse, code, err)
+			}
+			break
 		}
 		if code == 406 || code == 400 || code == 401 || code == 403 {
 			return nil, fmt.Errorf("PCE rejected request (HTTP %d): %s", code, responseSnippet(data))
@@ -670,75 +690,42 @@ func (c *Client) FetchDayOfTraffic(ctx context.Context, req AsyncQueryRequest, l
 		}
 	}
 	defer c.deleteAsyncResource(fmt.Sprintf("traffic_flows/async_queries/%s", queryUUID))
+	c.trafficStats.accepted.Add(1)
 	if logFn != nil {
 		logFn("PCE async query accepted; waiting for completion.")
 	}
 
-	// 2. Poll
-	backoff := 5 * time.Second
-	completedStatus := AsyncQueryStatus{}
-	pollStarted := time.Now()
-	lastHeartbeat := time.Time{}
-	lastStatus := ""
-	for {
-		data, code, err := c.request(ctx, "GET", fmt.Sprintf("traffic_flows/async_queries/%s", queryUUID), nil)
-		if err == nil && code == 200 {
-			var status AsyncQueryStatus
-			if err := json.Unmarshal(data, &status); err != nil {
-				return nil, fmt.Errorf("decode PCE query status: %w", err)
-			}
-			normalizedStatus := strings.ToLower(strings.TrimSpace(status.Status))
-			if normalizedStatus == "" {
-				normalizedStatus = "unknown"
-			}
-			if logFn != nil && (normalizedStatus != lastStatus || lastHeartbeat.IsZero() || time.Since(lastHeartbeat) >= asyncQueryHeartbeatPeriod) {
-				countDetails := ""
-				if status.MatchesCount > 0 || status.FlowsCount > 0 {
-					countDetails = fmt.Sprintf(" (matches=%d, available=%d)", status.MatchesCount, status.FlowsCount)
-				}
-				logFn(fmt.Sprintf("PCE async query status %s after %s%s.", normalizedStatus, time.Since(pollStarted).Round(time.Second), countDetails))
-				lastHeartbeat = time.Now()
-				lastStatus = normalizedStatus
-			}
-			if normalizedStatus == "completed" {
-				completedStatus = status
-				break
-			}
-			if normalizedStatus == "failed" {
-				return nil, fmt.Errorf("PCE query failed")
-			}
-		} else if logFn != nil && (lastHeartbeat.IsZero() || time.Since(lastHeartbeat) >= asyncQueryHeartbeatPeriod) {
-			if err != nil {
-				logFn(fmt.Sprintf("PCE async query status check is retrying after %s: %v.", time.Since(pollStarted).Round(time.Second), err))
-			} else {
-				logFn(fmt.Sprintf("PCE async query status check is retrying after %s (HTTP %d).", time.Since(pollStarted).Round(time.Second), code))
-			}
-			lastHeartbeat = time.Now()
-		}
-		select {
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
-				backoff = time.Duration(float64(backoff) * 1.5)
-				if backoff > 30*time.Second {
-					backoff = 30 * time.Second
-				}
-			}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	jobPath := "traffic_flows/async_queries/" + queryUUID
+	completedStatus, err := c.awaitTrafficJob(ctx, jobPath, logFn)
+	if err != nil {
+		return nil, err
 	}
+	var truncated *TruncatedQueryError
 	if completedStatus.MatchesCount > req.MaxResults {
-		return nil, fmt.Errorf("PCE query matched %d rows, exceeding the %d-row maximum (PCE reported %d available); use a smaller chunk interval to avoid an incomplete export: %w", completedStatus.MatchesCount, req.MaxResults, completedStatus.FlowsCount, ErrQueryResultTruncated)
+		truncated = &TruncatedQueryError{Matches: completedStatus.MatchesCount, Available: completedStatus.FlowsCount, Limit: req.MaxResults}
+		if req.KeepTruncated == nil || !req.KeepTruncated(truncated.Matches, truncated.Available) {
+			return nil, truncated
+		}
+		if logFn != nil {
+			logFn("Downloading the available rows from this capped PCE job as partial data.")
+		}
 	}
 
 	// 3. Download
 	blockedOnly := len(req.PolicyDecisions) == 1 && strings.EqualFold(req.PolicyDecisions[0], "blocked")
-	flows, code, err := c.downloadTrafficFlows(ctx, fmt.Sprintf("traffic_flows/async_queries/%s/download", queryUUID), blockedOnly, logFn)
+	flows, code, err := c.downloadExistingTrafficJob(ctx, jobPath+"/download", blockedOnly, logFn, completedStatus.FlowsCount)
 	if err != nil {
 		return nil, fmt.Errorf("download PCE query result: %w", err)
 	}
 	if code != 200 {
 		return nil, fmt.Errorf("download failed (HTTP %d)", code)
+	}
+	if len(flows) == 0 && (completedStatus.MatchesCount > 0 || completedStatus.FlowsCount > 0) {
+		return nil, fmt.Errorf("empty PCE download despite completed job reporting matches=%d, available=%d", completedStatus.MatchesCount, completedStatus.FlowsCount)
+	}
+	if truncated != nil {
+		truncated.Retained = true
+		return flows, truncated
 	}
 	return flows, nil
 }

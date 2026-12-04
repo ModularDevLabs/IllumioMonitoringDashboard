@@ -53,6 +53,7 @@ type DatasetOverlap struct {
 type DatasetCoverage struct {
 	Partial             bool                  `json:"partial,omitempty"`
 	MissingWindows      []ExtractionWindow    `json:"missing_windows,omitempty"`
+	CappedWindows       []ExtractionWindow    `json:"capped_windows,omitempty"`
 	Source              string                `json:"source"`
 	TrafficScope        string                `json:"traffic_scope"`
 	Files               []DatasetFileCoverage `json:"files"`

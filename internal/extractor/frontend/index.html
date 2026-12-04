@@ -332,6 +332,8 @@
                     <option value="all">All traffic (all policy decisions)</option>
                 </select>
                 <p class="mt-2 text-xs text-gray-400">All traffic includes allowed, potentially blocked, blocked, and unknown decisions. Traffic downloads are streamed without a fixed response-size cutoff. Queries truncated by the PCE's result-row limit are automatically split into smaller time windows.</p>
+                <label class="mt-3 block text-sm"><input id="keep_capped_rows" type="checkbox"> Keep available rows from persistently oversized windows (partial export)</label>
+                <p class="mt-1 text-xs text-gray-400">Off by default. When smaller windows still hit the PCE limit, this option can keep incomplete results instead of splitting further. They are marked partial, never complete. There is no fixed total run time limit; keep the application running and the computer awake.</p>
                 <p class="mt-2 text-xs text-gray-400">Sources, Destinations, and Services are optional. Leave any field blank to match all values for that field. Exclusions still apply, even when all three fields are blank.</p>
             </div>
             <div class="col-span-2 relative">
@@ -448,11 +450,13 @@
         </div>
 
         <!-- Progress -->
+        <p id="statusConnectionNotice" class="hidden mb-2 text-sm themed-muted" role="status"></p>
         <div id="progressArea" class="hidden">
             <div class="flex justify-between items-center mb-2">
                 <span id="statusLabel" class="text-sm font-semibold text-blue-300 italic">Initializing...</span>
                 <span id="percentLabel" class="text-sm font-bold text-blue-400">0%</span>
             </div>
+            <p id="windowCoverageLabel" class="mb-2 text-xs themed-muted"></p>
             <div class="w-full themed-panel rounded-full h-4 mb-8 overflow-hidden">
                 <div id="progressBar" class="bg-blue-500 h-full transition-all duration-300" style="width: 0%"></div>
             </div>
@@ -464,8 +468,8 @@
             <p id="partialOutputPath" class="mt-2 break-all text-xs font-mono"></p>
         </div>
 
-        <div class="rounded-lg p-4 h-64 overflow-y-auto text-xs font-mono border themed-panel" id="logBox" data-auto-collapsible="activity-log" data-collapse-title="Extraction Activity Log">
-            <div class="themed-muted italic">Logs will appear here...</div>
+        <div class="rounded-lg p-4 h-64 overflow-y-auto text-xs font-mono border themed-panel" id="logBox" data-auto-collapsible="activity-log" data-collapse-title="Extraction Activity Log (latest 1,000 lines)">
+            <div id="logLines"><div class="themed-muted italic">Logs will appear here...</div></div>
         </div>
         </div>
     </div>
@@ -475,7 +479,11 @@
     <script src="/blocked-traffic/assets/csv-import.js"></script>
     <script>
         let profiles = {};
-        let pollingInterval = null;
+        let statusTimer = null;
+        let statusPolling = false;
+        let statusInFlight = false;
+        let statusGeneration = 0;
+        let lastStatusAt = null;
         let discoveryLogInterval = null;
         const riskyServiceEntries = [
             'TCP:80',
@@ -571,6 +579,8 @@
             document.getElementById('uploadCSVBtn').addEventListener('click', uploadCSVAndOpenSummary);
             fetchProfiles();
             restoreLatestExtractionStatus();
+            window.addEventListener('focus', refreshStatusOnReturn);
+            document.addEventListener('visibilitychange', refreshStatusOnReturn);
         };
 
         async function fetchProfiles() {
@@ -630,7 +640,7 @@
             try {
                 const res = await fetch('/blocked-traffic/api/status');
                 const data = await res.json();
-                if (data.newLogs) data.newLogs.forEach(msg => log(msg));
+                if (data.newLogs) appendLogLines(data.newLogs);
                 updateDiscoveryProgress(data);
             } catch (_) {
                 // Best-effort log flush only.
@@ -809,6 +819,7 @@
             document.getElementById('start_date').value = p.start_date || '';
             document.getElementById('end_date').value = p.end_date || '';
 			document.getElementById('traffic_scope').value = p.traffic_scope || 'blocked';
+			document.getElementById('keep_capped_rows').checked = p.keep_capped_rows === true;
 			populateAnalysisLabelTypes(p.analysis_primary_label || 'env', p.analysis_secondary_label || 'app');
         }
 
@@ -842,15 +853,26 @@
         }
 
         function log(msg) {
-            const div = document.createElement('div');
-            div.className = 'mb-1';
-            const timestamp = document.createElement('span');
-            timestamp.className = 'text-gray-500';
-            timestamp.textContent = `[${new Date().toLocaleTimeString()}] `;
-            div.appendChild(timestamp);
-            div.appendChild(document.createTextNode(String(msg)));
+            appendLogLines([msg]);
+        }
+
+        function appendLogLines(messages) {
+            if (!messages.length) return;
+            const fragment = document.createDocumentFragment();
+            const time = '[' + new Date().toLocaleTimeString() + '] ';
+            for (const msg of messages.slice(-1000)) {
+                const div = document.createElement('div');
+                div.className = 'mb-1';
+                const timestamp = document.createElement('span');
+                timestamp.className = 'text-gray-500';
+                timestamp.textContent = time;
+                div.append(timestamp, document.createTextNode(String(msg)));
+                fragment.appendChild(div);
+            }
+            const lines = document.getElementById('logLines');
+            lines.appendChild(fragment);
+            while (lines.childElementCount > 1000) lines.firstElementChild.remove();
             const box = document.getElementById('logBox');
-            box.appendChild(div);
             box.scrollTop = box.scrollHeight;
         }
 
@@ -1036,6 +1058,13 @@
             const requestedChunkCount = Math.max(0, Number(data.requestedChunks || 0));
             const requestedChunks = Math.max(1, requestedChunkCount);
             const completedChunks = Math.max(0, Number(data.completedChunks || 0));
+            const windows = data.windowProgress || {};
+            const unqueried = Number(windows.unqueriedChunks || 0);
+            const failedChunks = Math.max(0, Number(data.failedChunks || 0));
+            const partialChunks = Number(windows.partialChunks || 0);
+            const missingChunks = Math.max(0, failedChunks - unqueried - partialChunks);
+            const processed = completedChunks + partialChunks + missingChunks;
+            const loadedDataset = Boolean(data.fileName) && requestedChunkCount === 0;
             const requestedDays = data.requestedDays || 90;
             const chunkInterval = data.chunkInterval || '1 day';
             const activeChunks = Number(data.activeChunks || 0);
@@ -1050,12 +1079,31 @@
                         : `PCE activity ${Math.floor(activityAgeSeconds / 60)}m ${activityAgeSeconds % 60}s ago`;
                 activityLabel = `; ${activeChunks} active ${activeChunks === 1 ? 'chunk' : 'chunks'}; ${ageLabel}`;
             }
-            const percent = Math.min(100, Math.round((completedChunks / requestedChunks) * 100));
+            const runStart = Date.parse(data.runStartedAt || '');
+            const elapsed = Math.floor((Date.now() - runStart) / 1000);
+            if (!data.done && !data.cancelled && runStart > 0 && elapsed >= 0) {
+                const duration = seconds => {
+                    if (seconds < 60) return seconds + 's';
+                    const minutes = Math.floor(seconds / 60);
+                    if (minutes < 60) return minutes + 'm';
+                    const hours = Math.floor(minutes / 60);
+                    return hours < 24 ? hours + 'h ' + minutes % 60 + 'm' : Math.floor(hours / 24) + 'd ' + hours % 24 + 'h';
+                };
+                activityLabel += '; elapsed ' + duration(elapsed);
+                if (activeChunks > 0 && processed >= 3 && processed < requestedChunks && elapsed >= 60) {
+                    activityLabel += '; about ' + duration(Math.ceil(elapsed * (requestedChunks - processed) / processed)) + ' remaining at current pace';
+                }
+            }
+            // Progress measures finished work, not the proportion with complete data.
+            const percent = Math.min(100, Math.floor((processed / requestedChunks) * 100));
             document.getElementById('progressArea').classList.remove('hidden');
             document.getElementById('progressBar').style.width = `${percent}%`;
-            document.getElementById('percentLabel').innerText = `${percent}%`;
-            document.getElementById('statusLabel').innerText = `Processed ${completedChunks}/${requestedChunks} ${chunkInterval} chunks across ${requestedDays} days (${data.totalConnections} unique connections${activityLabel})`;
-            if (data.newLogs) data.newLogs.forEach(msg => log(msg));
+            document.getElementById('percentLabel').innerText = `${percent}% processed`;
+            document.getElementById('statusLabel').innerText = `Processed ${processed}/${requestedChunks} original ${chunkInterval} chunks across ${requestedDays} days (${data.totalConnections || 0} unique connections${activityLabel})`;
+            document.getElementById('windowCoverageLabel').innerText = requestedChunkCount
+                ? `Original chunks: ${completedChunks} complete · ${partialChunks} partial · ${missingChunks} missing${unqueried ? ' · ' + unqueried + ' not started' : ''}. Query windows (including subdivisions): ${windows.completeWindows || 0} complete · ${windows.cappedWindows || 0} capped (partial rows) · ${windows.missingWindows || 0} missing.${!data.done ? ' Results are held in memory until the CSV is written.' : ''}`
+                : '';
+            if (data.newLogs) appendLogLines(data.newLogs);
 
             // A cancellation request is not terminal. The backend sets done only
             // after any salvage CSV and its coverage sidecar are durably closed.
@@ -1069,9 +1117,7 @@
             if (!terminal) return false;
 
             resetButtons();
-            const failedChunks = Math.max(0, Number(data.failedChunks || 0));
             const hasArtifact = Boolean(data.fileName);
-            const importedDataset = String(data.fileName || '').startsWith('Imported CSV');
             const partial = hasArtifact && Boolean(data.partial || data.cancelled || failedChunks > 0 || data.error);
             if (hasArtifact) {
                 document.getElementById('summaryLinkWrap').classList.remove('hidden');
@@ -1083,13 +1129,13 @@
                         ? ` ${failedChunks} original ${failedChunks === 1 ? 'chunk did' : 'chunks did'} not complete in full.`
                         : '';
                     document.getElementById('partialOutputMessage').innerText = `${reason}${failedChunkText} Analytics remain available, but totals and trends are incomplete and must not be treated as a complete baseline.`;
-                    document.getElementById('partialOutputPath').innerText = `Saved CSV: ${data.fileName}`;
+                    document.getElementById('partialOutputPath').innerText = (loadedDataset ? 'Dataset: ' : 'Saved CSV: ') + data.fileName;
                     document.getElementById('partialOutputWarning').classList.remove('hidden');
-                    document.getElementById('statusLabel').innerText = importedDataset
-                        ? 'Partial imported dataset loaded.'
-                        : `Partial extraction saved (${completedChunks}/${requestedChunks} chunks${failedChunks > 0 ? `; ${failedChunks} failed` : ''})`;
+                    document.getElementById('statusLabel').innerText = loadedDataset
+                        ? 'Partial dataset loaded.'
+                        : `Partial extraction saved (${completedChunks}/${requestedChunks} original chunks fully covered).`;
                     document.getElementById('statusLabel').style.color = 'var(--warn)';
-                    document.getElementById('percentLabel').innerText = importedDataset ? 'Partial' : `${percent}% partial`;
+                    document.getElementById('percentLabel').innerText = loadedDataset ? 'Partial' : `${percent}% processed · Partial coverage`;
                     document.getElementById('summaryLink').innerText = 'View Analytics for the saved partial extraction';
                     document.getElementById('heatmapLink').innerText = 'View Heatmaps for the saved partial extraction';
                     document.getElementById('executiveSummaryLink').innerText = 'View Executive Summary with partial-coverage warnings';
@@ -1099,7 +1145,8 @@
                         : `INCOMPLETE EXTRACTION: ${reason}${failedChunkText}`;
                     log(logReason);
                 } else {
-                    document.getElementById('statusLabel').innerText = 'Extraction completed successfully.';
+                    document.getElementById('statusLabel').innerText = loadedDataset ? 'Dataset loaded.' : 'Extraction completed successfully.';
+                    if (loadedDataset) document.getElementById('percentLabel').innerText = '';
                     document.getElementById('statusLabel').style.color = 'var(--accent)';
                     log(`COMPLETED: ${data.fileName}`);
                 }
@@ -1119,43 +1166,58 @@
         }
 
         async function refreshExtractionStatus() {
-            const res = await fetch('/blocked-traffic/api/status', { cache: 'no-store' });
-            const data = await res.json();
-            return renderExtractionStatus(data);
-        }
-
-        function pollStatus() {
-            if (pollingInterval) clearInterval(pollingInterval);
-            const refresh = async () => {
-                try {
-                    if (await refreshExtractionStatus()) {
-                        clearInterval(pollingInterval);
-                        pollingInterval = null;
-                    }
-                } catch (error) {
-                    log(`Status update failed: ${error.message}`);
-                }
-            };
-            refresh();
-            pollingInterval = setInterval(refresh, 1000);
-        }
-
-        async function restoreLatestExtractionStatus() {
+            if (!statusPolling || statusInFlight) return;
+            clearTimeout(statusTimer);
+            const generation = statusGeneration;
+            statusInFlight = true;
+            let nextDelay = 1000;
+            const notice = document.getElementById('statusConnectionNotice');
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 10000);
             try {
-                const res = await fetch('/blocked-traffic/api/status', { cache: 'no-store' });
+                const res = await fetch('/blocked-traffic/api/status', { cache: 'no-store', signal: controller.signal });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
                 const data = await res.json();
-                const hasExtractionState = Number(data.requestedChunks || 0) > 0 || Boolean(data.fileName) || Boolean(data.done) || Boolean(data.cancelled);
-                if (!hasExtractionState) return;
-                const terminal = renderExtractionStatus(data);
-                if (!terminal) {
+                if (generation !== statusGeneration) return;
+                lastStatusAt = new Date();
+                notice.classList.add('hidden');
+                notice.innerText = '';
+                const hasState = Number(data.requestedChunks || 0) > 0 || data.fileName || data.done || data.cancelled;
+                if (!hasState || renderExtractionStatus(data)) {
+                    statusPolling = false;
+                } else {
                     document.getElementById('startBtn').classList.add('hidden');
                     document.getElementById('cancelBtn').classList.remove('hidden');
                     document.getElementById('cancelBtn').disabled = Boolean(data.cancelled);
-                    pollStatus();
                 }
             } catch (error) {
-                log(`Could not restore the latest extraction status: ${error.message}`);
+                if (generation !== statusGeneration) return;
+                nextDelay = 5000;
+                const lastSeen = lastStatusAt ? ' Last update: ' + lastStatusAt.toLocaleString() + '.' : '';
+                notice.innerText = 'Cannot reach extraction status. The run may still be progressing on the server.' + lastSeen + ' Reconnecting…';
+                notice.classList.remove('hidden');
+            } finally {
+                clearTimeout(timeout);
+                statusInFlight = false;
+                if (statusPolling) {
+                    statusTimer = setTimeout(refreshExtractionStatus, generation === statusGeneration ? nextDelay : 0);
+                }
             }
+        }
+
+        function pollStatus() {
+            // Starting a new run supersedes any outstanding previous status read.
+            statusGeneration++;
+            statusPolling = true;
+            return refreshExtractionStatus();
+        }
+
+        function refreshStatusOnReturn() {
+            if (!document.hidden && statusPolling) return refreshExtractionStatus();
+        }
+
+        function restoreLatestExtractionStatus() {
+            return pollStatus();
         }
 
         function resetButtons() {
@@ -1217,6 +1279,7 @@
                 services: document.getElementById('services').value,
 				exclude_services: document.getElementById('exclude_services').value,
 				traffic_scope: document.getElementById('traffic_scope').value || 'blocked',
+				keep_capped_rows: document.getElementById('keep_capped_rows').checked,
                 save_path: document.getElementById('save_path').value,
                 file_name: document.getElementById('file_name').value,
                 days: dateRange.days,

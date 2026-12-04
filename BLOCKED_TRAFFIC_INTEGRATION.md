@@ -28,6 +28,14 @@ Manual profiles and automation templates can exclude services independently of t
 
 Dashboard collection and traffic extraction run concurrently in independent Go workers. They use separate credentials, HTTP clients, contexts, retry state, and progress state, so a dashboard refresh never cancels or replaces an extraction request. Because both functions ultimately reach the same PCE, the extractor also emits periodic per-chunk PCE heartbeats and retains its chunk timeout/retry safeguards to make server-side queueing or throttling visible without pausing dashboard collection.
 
+## Running multi-day extractions
+
+Manual and scheduled traffic extractions have no whole-run time limit. Each PCE query attempt still has its own timeout. You can leave the page or lock the screen; keep the dashboard process running and the machine awake. Data is aggregated in memory until the CSV is written, so restarting the dashboard or computer does not resume the job. To stop deliberately, use **Cancel** and wait for the save confirmation. For independently saved segments, use non-overlapping date ranges and import the resulting CSVs together.
+
+By default an oversized query is split into smaller windows to obtain complete results. If you can accept incomplete totals, enable **Keep available rows from persistently oversized windows (partial export)** in the extractor or report template. If splitting does not reduce the reported match count or further splitting is not possible, it downloads the available rows from the existing query. Progress distinguishes complete, capped, and missing coverage. Capped data is saved as `_PARTIAL.csv` with an adjacent `.extraction.json` recording each affected window and its row counts. Partial runs are not successful scheduled deliveries or comparison baselines.
+
+Progress includes elapsed time and, after enough original chunks finish, estimated time remaining. This is a rolling estimate, not a deadline: dense windows can require more queries than quiet ones.
+
 ## Credential boundary
 
 The two functions intentionally keep independent Illumio credentials.

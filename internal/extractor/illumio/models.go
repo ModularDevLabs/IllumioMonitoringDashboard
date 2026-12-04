@@ -94,6 +94,9 @@ type AsyncQueryRequest struct {
 	StartDate         string         `json:"start_date"`
 	EndDate           string         `json:"end_date"`
 	MaxResults        int            `json:"max_results"`
+	// Local policy only: decide whether to download a known-incomplete result
+	// from this still-live job, rather than issuing another POST for it.
+	KeepTruncated func(matches, available int) bool `json:"-"`
 }
 
 type ServiceFilter struct {

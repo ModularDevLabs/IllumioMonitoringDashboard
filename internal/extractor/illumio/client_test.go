@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -447,7 +448,10 @@ func TestDownloadTrafficFlowsUsesCallerDeadlineInsteadOfSharedClientTimeout(t *t
 
 func TestFetchDayOfTrafficCleansUpAfterDownloadRateLimit(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testRateLimitCleanup)
+}
 
+func testRateLimitCleanup(t *testing.T) {
 	client := NewClient("https://pce.example.com", "1", "key", "secret")
 	deleted := false
 	client.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {

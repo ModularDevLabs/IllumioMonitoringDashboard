@@ -35,6 +35,7 @@ var staticFiles embed.FS
 var appVersion = "development"
 
 type PCEProfile struct {
+	KeepCappedRows    bool   `json:"keep_capped_rows,omitempty"`
 	Name              string `json:"name"`
 	PCEURL            string `json:"pce_url"`
 	OrgID             string `json:"org_id"`
@@ -58,6 +59,7 @@ type PCEProfile struct {
 }
 
 type PublicPCEProfile struct {
+	KeepCappedRows    bool   `json:"keep_capped_rows,omitempty"`
 	Name              string `json:"name"`
 	PCEURL            string `json:"pce_url"`
 	OrgID             string `json:"org_id"`
@@ -80,6 +82,7 @@ type PublicPCEProfile struct {
 
 func (profile PCEProfile) public() PublicPCEProfile {
 	return PublicPCEProfile{
+		KeepCappedRows:    profile.KeepCappedRows,
 		Name:              profile.Name,
 		PCEURL:            profile.PCEURL,
 		OrgID:             profile.OrgID,
@@ -104,6 +107,7 @@ func (profile PCEProfile) public() PublicPCEProfile {
 type AppState struct {
 	Mu               sync.Mutex
 	CompletedChunks  int
+	WindowProgress   extractionWindowProgress
 	RequestedDays    int
 	RequestedChunks  int
 	ChunkInterval    string
@@ -115,6 +119,7 @@ type AppState struct {
 	DiscoveryActive  bool
 	TotalConnections int
 	Logs             []string
+	OmittedLogLines  int
 	IsDone           bool
 	IsCancelled      bool
 	IsPartial        bool
@@ -278,7 +283,6 @@ const (
 	appConfigDirName    = "illumio-monitoring-dashboard-extractor"
 	maxJSONRequestSize  = 1 << 20
 	maxCSVUploadFiles   = 60
-	maxExtractionTime   = 24 * time.Hour
 	maxChunkQueryTime   = 30 * time.Minute
 	maxChunkAttempts    = 3
 	maxExtractionChunks = 200000
@@ -288,14 +292,28 @@ func addLog(msg string) {
 	log.Println(msg)
 	state.Mu.Lock()
 	defer state.Mu.Unlock()
-	state.Logs = append(state.Logs, msg)
+	state.appendLiveLog(msg)
 	lower := strings.ToLower(strings.TrimSpace(msg))
 	if strings.HasPrefix(lower, "error") || strings.Contains(lower, "aborted without writing") || strings.Contains(lower, "time limit") {
 		state.RunError = msg
 	}
 }
 
-func markRunFinished(fileName string, cancelled bool) {
+// extractionResult belongs to the run that produced it. Once published,
+// analytics and coverage slices are read-only; loading another dataset replaces
+// them wholesale rather than modifying previously published data.
+type extractionResult struct {
+	fileName     string
+	cancelled    bool
+	partial      bool
+	failedChunks int
+	runError     string
+	summary      []PortProtocolSummary
+	insights     AnalyticsInsights
+	coverage     DatasetCoverage
+}
+
+func markRunFinished(fileName string, cancelled bool) extractionResult {
 	state.Mu.Lock()
 	cancel := state.CancelFunc
 	state.ActiveChunks = 0
@@ -303,11 +321,16 @@ func markRunFinished(fileName string, cancelled bool) {
 	state.IsDone = true
 	state.IsCancelled = cancelled
 	state.FileName = fileName
+	result := extractionResult{
+		fileName: fileName, cancelled: cancelled, partial: state.IsPartial, failedChunks: state.FailedChunks,
+		runError: state.RunError, summary: state.LastSummary, insights: state.LastInsights, coverage: state.DatasetCoverage,
+	}
 	state.CancelFunc = nil
 	state.Mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	return result
 }
 
 func discoveryCacheKey(cfg Config) string {
@@ -1104,6 +1127,7 @@ func handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 type Config struct {
+	KeepCappedRows    bool   `json:"keep_capped_rows,omitempty"`
 	ProfileName       string `json:"profile_name"`
 	PCEURL            string `json:"pce_url"`
 	OrgID             string `json:"org_id"`
@@ -1392,6 +1416,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	state.Mu.Lock()
 	response := map[string]interface{}{
 		"completedChunks":  state.CompletedChunks,
+		"windowProgress":   state.WindowProgress,
 		"requestedDays":    state.RequestedDays,
 		"requestedChunks":  state.RequestedChunks,
 		"chunkInterval":    state.ChunkInterval,
@@ -1399,7 +1424,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		"runStartedAt":     state.RunStartedAt,
 		"lastProgressAt":   state.LastProgressAt,
 		"totalConnections": state.TotalConnections,
-		"newLogs":          state.Logs,
+		"newLogs":          state.takeLiveLogs(),
 		"done":             state.IsDone,
 		"cancelled":        state.IsCancelled,
 		"partial":          state.IsPartial,
@@ -1411,7 +1436,6 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		"discoveryActive":  state.DiscoveryActive,
 		"trafficScope":     normalizedTrafficScope(state.TrafficScope),
 	}
-	state.Logs = []string{}
 	state.Mu.Unlock()
 	_ = json.NewEncoder(w).Encode(response)
 }
@@ -2106,19 +2130,32 @@ func importedCSVConnectionIdentity(row []string, getValue func([]string, string)
 }
 
 func mergeImportedAnalyticsRecords(records []AnalyticsRecord) []AnalyticsRecord {
-	merged := make(map[string]AnalyticsRecord, len(records))
-	order := make([]string, 0, len(records))
-	for index, record := range records {
-		key := record.Identity
+	// Keep one full output record per identity. Indexing first sizes the output
+	// to the exact number of distinct connections, even on duplicate-heavy
+	// imports. Input rows remain intact for the per-month analytics.
+	positions := make(map[string]int, len(records))
+	slots := make([]int, len(records))
+	for i := range records {
+		key := records[i].Identity
 		if key == "" {
-			key = fmt.Sprintf("record-%d", index)
+			key = "record-" + strconv.Itoa(i)
 		}
-		existing, ok := merged[key]
-		if !ok {
-			merged[key] = record
-			order = append(order, key)
+		if pos, ok := positions[key]; ok {
+			slots[i] = pos
+		} else {
+			pos := len(positions)
+			positions[key] = pos
+			slots[i] = ^pos // first occurrence, in input order
+		}
+	}
+	result := make([]AnalyticsRecord, len(positions))
+	for i, pos := range slots {
+		record := &records[i]
+		if pos < 0 {
+			result[^pos] = *record
 			continue
 		}
+		existing := &result[pos]
 		existing.FlowCount += record.FlowCount
 		if existing.FirstSeen.IsZero() || (!record.FirstSeen.IsZero() && record.FirstSeen.Before(existing.FirstSeen)) {
 			existing.FirstSeen = record.FirstSeen
@@ -2126,11 +2163,6 @@ func mergeImportedAnalyticsRecords(records []AnalyticsRecord) []AnalyticsRecord 
 		if record.LastSeen.After(existing.LastSeen) {
 			existing.LastSeen = record.LastSeen
 		}
-		merged[key] = existing
-	}
-	result := make([]AnalyticsRecord, 0, len(order))
-	for _, key := range order {
-		result = append(result, merged[key])
 	}
 	return result
 }
@@ -2183,6 +2215,13 @@ func (reader csvContextReader) Read(buffer []byte) (int, error) {
 
 func handleImportCSV(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) || !requireSameOrigin(w, r) {
+		return
+	}
+	state.Mu.Lock()
+	extracting := state.CancelFunc != nil
+	state.Mu.Unlock()
+	if extracting {
+		writeJSONError(w, http.StatusConflict, activeExtractionAnalysisMessage)
 		return
 	}
 	select {
@@ -2317,6 +2356,16 @@ func handleImportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 
 	state.Mu.Lock()
+	// A scheduled or interactive extraction may have started during parsing.
+	if state.CancelFunc != nil {
+		state.Mu.Unlock()
+		message := activeExtractionAnalysisMessage
+		if datasetID != "" {
+			message += " The named dataset was saved and can be loaded later."
+		}
+		writeJSONError(w, http.StatusConflict, message)
+		return
+	}
 	state.LastSummary = parsed.Summary
 	state.LastInsights = parsed.Insights
 	state.AnalysisRevision = newAnalysisRevision()
@@ -2329,6 +2378,9 @@ func handleImportCSV(w http.ResponseWriter, r *http.Request) {
 	state.IsCancelled = false
 	state.IsPartial = parsed.Coverage.Partial
 	state.FailedChunks = 0
+	state.RequestedChunks = 0
+	state.CompletedChunks = 0
+	state.WindowProgress = extractionWindowProgress{}
 	state.RunError = ""
 	state.Mu.Unlock()
 	log.Printf("[CSV import] completed %d file(s) in %s", len(fileNames), time.Since(started).Round(time.Millisecond))
@@ -2407,6 +2459,7 @@ func beginExtractionWithContext(parent context.Context, cfg Config) (Config, con
 		return Config{}, nil, fmt.Errorf("an extraction is already running")
 	}
 	state.CompletedChunks = 0
+	state.WindowProgress = extractionWindowProgress{}
 	state.RequestedDays = requestedDays
 	state.RequestedChunks = requestedChunks
 	state.ChunkInterval = chunkLabel
@@ -2419,6 +2472,7 @@ func beginExtractionWithContext(parent context.Context, cfg Config) (Config, con
 	state.IsPartial = false
 	state.FailedChunks = 0
 	state.Logs = []string{}
+	state.OmittedLogLines = 0
 	state.FileName = ""
 	state.LastSummary = nil
 	state.LastInsights = AnalyticsInsights{}
@@ -2429,7 +2483,9 @@ func beginExtractionWithContext(parent context.Context, cfg Config) (Config, con
 	state.TrafficScope = resolved.TrafficScope
 	state.RunError = ""
 
-	ctx, cancel := context.WithTimeout(parent, maxExtractionTime)
+	// Large extractions can span several days. The caller can still cancel
+	// the run, and each individual PCE query attempt has its own deadline.
+	ctx, cancel := context.WithCancel(parent)
 	state.CancelFunc = cancel
 	state.Mu.Unlock()
 	return resolved, ctx, nil
@@ -2818,18 +2874,29 @@ func endpointDisplayName(flow illumio.TrafficFlow, isSource bool) string {
 }
 
 func topTalkersFromMap(items map[string]TalkerSummary, limit int) []TalkerSummary {
-	results := make([]TalkerSummary, 0, len(items))
-	for _, item := range items {
-		results = append(results, item)
+	// The report asks for 12 or 15 winners. Consider every candidate, but
+	// retain only those winners, using the same name tie-break at the cutoff.
+	limit = min(limit, len(items))
+	results := make([]TalkerSummary, 0, limit)
+	if limit == 0 {
+		return results
 	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].FlowCount != results[j].FlowCount {
-			return results[i].FlowCount > results[j].FlowCount
+	better := func(a, b TalkerSummary) bool {
+		if a.FlowCount != b.FlowCount {
+			return a.FlowCount > b.FlowCount
 		}
-		return results[i].Name < results[j].Name
-	})
-	if len(results) > limit {
-		results = results[:limit]
+		return a.Name < b.Name
+	}
+	for _, item := range items {
+		if len(results) == limit && !better(item, results[limit-1]) {
+			continue
+		}
+		pos := sort.Search(len(results), func(i int) bool { return better(item, results[i]) })
+		if len(results) < limit {
+			results = append(results, TalkerSummary{})
+		}
+		copy(results[pos+1:], results[pos:])
+		results[pos] = item
 	}
 	return results
 }
@@ -3093,7 +3160,7 @@ func buildInsightsForDimensions(records []AnalyticsRecord, primaryLabelKey, seco
 	}
 }
 
-func runExtraction(ctx context.Context, cfg Config) {
+func runExtraction(ctx context.Context, cfg Config) extractionResult {
 	addLog("Dashboard monitoring refreshes continue independently while this extraction runs.")
 	client := illumio.NewClient(cfg.PCEURL, cfg.OrgID, cfg.APIKey, cfg.APISecret)
 	var discoveryData DiscoveryData
@@ -3109,8 +3176,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 		fetchedDiscovery, err := fetchDiscoveryData(ctx, client, "Extraction discovery:")
 		if err != nil {
 			addLog(fmt.Sprintf("Error: %v", err))
-			markRunFinished("", ctx.Err() != nil)
-			return
+			return markRunFinished("", ctx.Err() != nil)
 		}
 		discoveryData = fetchedDiscovery
 		state.Mu.Lock()
@@ -3131,8 +3197,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 	primaryLabelKey, secondaryLabelKey, err := resolveAnalysisLabelKeys(cfg.AnalysisPrimary, cfg.AnalysisSecondary, allLabels)
 	if err != nil {
 		addLog(fmt.Sprintf("Error: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	addLog(fmt.Sprintf("Analysis dimensions: primary=%s, secondary=%s", primaryLabelKey, secondaryLabelKey))
 
@@ -3210,8 +3275,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 	recordUnknown("Service exclusions", serviceExclusionWarnings)
 	if len(unresolved) != 0 {
 		addLog("Error: unrecognized traffic filters (" + strings.Join(unresolved, "; ") + "). No traffic query was sent. Reload policy objects or correct the filters and try again.")
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 
 	type FlowKey struct {
@@ -3252,20 +3316,18 @@ func runExtraction(ctx context.Context, cfg Config) {
 	rangeStart, rangeEnd, requestedDays, err := extractionDateRange(cfg, now)
 	if err != nil {
 		addLog(fmt.Sprintf("Error: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	chunkDuration, chunkLabel, err := parseChunkInterval(cfg.ChunkIntvl)
 	if err != nil {
 		addLog(fmt.Sprintf("Error: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	chunks := buildExtractionChunks(rangeStart, rangeEnd, chunkDuration)
 
 	jobs := make(chan int, len(chunks))
 	var wg sync.WaitGroup
-	var completedWindows, missingWindows []ExtractionWindow
+	var completedWindows, cappedWindows, missingWindows []ExtractionWindow
 	processedChunks := make([]bool, len(chunks))
 	for w := 1; w <= 3; w++ {
 		wg.Add(1)
@@ -3294,9 +3356,16 @@ func runExtraction(ctx context.Context, cfg Config) {
 						state.Mu.Unlock()
 						addLog(fmt.Sprintf("Chunk %d/%d: %s", chunkIdx+1, len(chunks), message))
 					}
-					commit := func(window extractionChunk, flows []illumio.TrafficFlow) {
+					chunkHasRetainedWindow := false
+					chunkCapped := false
+					commit := func(window ExtractionWindow, flows []illumio.TrafficFlow) {
 						aggMu.Lock()
-						completedWindows = append(completedWindows, ExtractionWindow{Start: window.Start, EndExclusive: window.End})
+						if window.RetainedRows > 0 {
+							chunkCapped = true
+							cappedWindows = append(cappedWindows, window)
+						} else {
+							completedWindows = append(completedWindows, window)
+						}
 						for _, f := range flows {
 							connectionKey := FlowKey{
 								SrcIP: f.SrcIP, DstIP: f.DstIP, Port: f.DstPort, Proto: f.Proto,
@@ -3373,21 +3442,26 @@ func runExtraction(ctx context.Context, cfg Config) {
 						}
 						state.Mu.Lock()
 						state.TotalConnections = len(connectionSet)
+						chunkHasRetainedWindow = true
+						state.WindowProgress.retainWindow(window.RetainedRows > 0)
 						state.Mu.Unlock()
 						aggMu.Unlock()
-						chunkLog(fmt.Sprintf("%s to %s: %d connections gathered", window.Start.Format(time.RFC3339), window.End.Format(time.RFC3339), len(flows)))
+						chunkLog(fmt.Sprintf("%s to %s: %d PCE traffic rows retained", window.Start.Format(time.RFC3339), window.EndExclusive.Format(time.RFC3339), len(flows)))
 					}
-					gaps := fetchExtractionChunk(ctx, req, chunks[chunkIdx], client.FetchDayOfTraffic, commit, chunkLog)
+					gaps := fetchExtractionChunkWithPolicy(ctx, req, chunks[chunkIdx], client.FetchDayOfTraffic, cfg.KeepCappedRows, commit, chunkLog, recordMissingWindowProgress)
 					finishChunk()
 					processedChunks[chunkIdx] = true
 					aggMu.Lock()
 					missingWindows = append(missingWindows, gaps...)
 					aggMu.Unlock()
 					state.Mu.Lock()
-					if len(gaps) == 0 {
+					if len(gaps) == 0 && !chunkCapped {
 						state.CompletedChunks++
 					} else {
 						state.FailedChunks++
+						if chunkHasRetainedWindow {
+							state.WindowProgress.PartialChunks++
+						}
 					}
 					state.Mu.Unlock()
 					for _, gap := range gaps {
@@ -3398,14 +3472,22 @@ func runExtraction(ctx context.Context, cfg Config) {
 		}()
 	}
 	addLog(fmt.Sprintf("Extraction window: %s through %s (%d days) using %s chunks (%d total); traffic scope: %s.", rangeStart.Format("2006-01-02"), rangeEnd.Format("2006-01-02"), requestedDays, chunkLabel, len(chunks), normalizedTrafficScope(cfg.TrafficScope)))
+	if cfg.KeepCappedRows {
+		addLog("Capped-window handling: best effort. Persistently oversized results may be retained, marked partial. No whole-run deadline.")
+	} else {
+		addLog("Capped-window handling: exact. Oversized results will be subdivided; unrecoverable windows will be marked missing. No whole-run deadline.")
+	}
 	for i := 0; i < len(chunks); i++ {
 		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
 
+	unqueriedChunks := 0
+	addLog(client.TrafficQueryStatistics())
 	for i, processed := range processedChunks {
 		if !processed {
+			unqueriedChunks++
 			reason := "window was not queried"
 			if ctx.Err() != nil {
 				reason = ctx.Err().Error()
@@ -3414,22 +3496,23 @@ func runExtraction(ctx context.Context, cfg Config) {
 		}
 	}
 	sortExtractionWindows(completedWindows)
+	sortExtractionWindows(cappedWindows)
 	sortExtractionWindows(missingWindows)
-	partial := len(missingWindows) > 0
+	partial := len(missingWindows) > 0 || len(cappedWindows) > 0
 	cancelled := errors.Is(ctx.Err(), context.Canceled)
 	state.Mu.Lock()
 	completedChunks := state.CompletedChunks
+	state.WindowProgress.UnqueriedChunks = unqueriedChunks
 	state.IsPartial = partial
 	state.FailedChunks = len(chunks) - completedChunks
 	state.Mu.Unlock()
-	if len(completedWindows) == 0 {
+	if len(completedWindows) == 0 && len(cappedWindows) == 0 {
 		addLog("Error: no traffic query windows completed successfully; no CSV could be saved. See the missing-window errors above.")
-		markRunFinished("", cancelled)
-		return
+		return markRunFinished("", cancelled)
 	}
 	warning := ""
 	if partial {
-		warning = fmt.Sprintf("INCOMPLETE EXTRACTION: %d/%d original chunks completed; %d smaller or original window(s) missing. Saved data covers successful windows only; missing activity is unknown, not zero.", completedChunks, len(chunks), len(missingWindows))
+		warning = fmt.Sprintf("INCOMPLETE EXTRACTION: %d/%d original chunks fully covered; %d capped window(s) retained with incomplete rows; %d window(s) missing. Missing activity is unknown, not zero.", completedChunks, len(chunks), len(cappedWindows), len(missingWindows))
 		if ctx.Err() != nil {
 			warning += " Extraction stopped: " + ctx.Err().Error() + "."
 		}
@@ -3442,8 +3525,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 	finalPath, err := outputCSVPath(cfg.SavePath, cfg.FileName)
 	if err != nil {
 		addLog(fmt.Sprintf("Error: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	if partial {
 		finalPath = partialCSVPath(finalPath)
@@ -3458,8 +3540,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 	}
 	if err != nil {
 		addLog(fmt.Sprintf("Error: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	outputComplete := false
 	defer func() {
@@ -3487,8 +3568,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 	}
 	if err := w.Write(header); err != nil {
 		addLog(fmt.Sprintf("Error writing CSV header: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 
 	summaryMap := make(map[string]PortProtocolSummary)
@@ -3545,8 +3625,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 		}
 		if err := w.Write(row); err != nil {
 			addLog(fmt.Sprintf("Error writing CSV row: %v", err))
-			markRunFinished("", false)
-			return
+			return markRunFinished("", false)
 		}
 
 		summaryKey := fmt.Sprintf("%s:%d", protocol, flow.DstPort)
@@ -3585,25 +3664,22 @@ func runExtraction(ctx context.Context, cfg Config) {
 	w.Flush()
 	if err := w.Error(); err != nil {
 		addLog(fmt.Sprintf("Error writing CSV: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	if err := f.Sync(); err != nil {
 		addLog(fmt.Sprintf("Error syncing CSV: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	if err := f.Close(); err != nil {
 		addLog(fmt.Sprintf("Error closing CSV: %v", err))
-		markRunFinished("", false)
-		return
+		return markRunFinished("", false)
 	}
 	// The valid CSV is durable. Later report/manifest errors must not delete it.
 	outputComplete = true
 	manifest := extractionManifest{
 		Version: 1, Partial: partial, CSVFile: filepath.Base(finalPath), RequestedStart: rangeStart,
 		RequestedEnd: rangeEnd.Add(24 * time.Hour), RequestedChunks: len(chunks), CompletedChunks: completedChunks,
-		CompletedWindows: completedWindows, MissingWindows: missingWindows, Warning: warning,
+		CompletedWindows: completedWindows, CappedWindows: cappedWindows, MissingWindows: missingWindows, Warning: warning,
 	}
 	if err := writeExtractionManifest(finalPath, manifest); err != nil {
 		addLog(fmt.Sprintf("Warning: CSV saved, but could not save the extraction coverage file: %v", err))
@@ -3698,7 +3774,7 @@ func runExtraction(ctx context.Context, cfg Config) {
 		}
 		return insights.MonthlyExternalDestinations[i].Destination < insights.MonthlyExternalDestinations[j].Destination
 	})
-	coverage := coverageForExtraction(finalPath, normalizedTrafficScope(cfg.TrafficScope), len(aggregatedFlows), completedWindows, missingWindows, warning)
+	coverage := coverageForExtractionWithCapped(finalPath, normalizedTrafficScope(cfg.TrafficScope), len(aggregatedFlows), completedWindows, cappedWindows, missingWindows, warning)
 	if info, err := statRootedFile(finalPath); err == nil {
 		coverage.Files[0].Size = info.Size()
 		addLog(fmt.Sprintf("CSV output: %d rows, %d bytes (%.1f MiB). PCE download sizes include response metadata and can be much larger.", len(aggregatedFlows), info.Size(), float64(info.Size())/(1<<20)))
@@ -3717,5 +3793,5 @@ func runExtraction(ctx context.Context, cfg Config) {
 	} else {
 		addLog(fmt.Sprintf("SUCCESS: Final data saved to %s", finalPath))
 	}
-	markRunFinished(finalPath, cancelled)
+	return markRunFinished(finalPath, cancelled)
 }

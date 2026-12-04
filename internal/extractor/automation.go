@@ -27,6 +27,7 @@ const (
 )
 
 type ReportTemplate struct {
+	KeepCappedRows        bool        `json:"keep_capped_rows,omitempty"`
 	ID                    string      `json:"id"`
 	Name                  string      `json:"name"`
 	ProfileName           string      `json:"profile_name"`
@@ -405,7 +406,8 @@ func templateToConfig(template ReportTemplate, runID string, now time.Time) Conf
 		SavePath:        template.SavePath, FileName: expandFileNamePattern(template.FileNamePattern, template, now, runID),
 		Days: template.Days, ChunkIntvl: template.ChunkInterval,
 		AnalysisPrimary: template.AnalysisPrimary, AnalysisSecondary: template.AnalysisSecondary,
-		TrafficScope: normalizedTrafficScope(template.TrafficScope),
+		TrafficScope:   normalizedTrafficScope(template.TrafficScope),
+		KeepCappedRows: template.KeepCappedRows,
 	}
 }
 
@@ -931,36 +933,30 @@ func (manager *AutomationManager) executeRun(parent context.Context, runID strin
 	}
 	manager.mu.Unlock()
 
-	runExtraction(runCtx, resolved)
+	result := runExtraction(runCtx, resolved)
+	manager.finishExtractedRun(parent, runID, template, result)
+}
 
-	state.Mu.Lock()
-	artifactPath := state.FileName
-	cancelled := state.IsCancelled
-	partial := state.IsPartial
-	failedChunks := state.FailedChunks
-	summary := append([]PortProtocolSummary(nil), state.LastSummary...)
-	insights := state.LastInsights
-	coverage := state.DatasetCoverage
-	runError := state.RunError
-	state.Mu.Unlock()
+func (manager *AutomationManager) finishExtractedRun(parent context.Context, runID string, template ReportTemplate, result extractionResult) {
+	artifactPath, runError := result.fileName, result.runError
 	if artifactPath == "" {
 		if runError == "" {
 			runError = "extraction did not produce an artifact"
 		}
-		if cancelled {
+		if result.cancelled {
 			manager.finishCancelledRun(runID)
 			return
 		}
 		manager.finishFailedRun(parent, runID, errors.New(runError))
 		return
 	}
-	if partial || cancelled || failedChunks > 0 || strings.TrimSpace(runError) != "" {
-		manager.finishPartialRun(parent, runID, artifactPath, partialRunError(cancelled, failedChunks, runError))
+	if result.partial || result.coverage.Partial || result.cancelled || result.failedChunks > 0 || strings.TrimSpace(runError) != "" {
+		manager.finishPartialRun(parent, runID, artifactPath, partialRunError(result.cancelled, result.failedChunks, runError))
 		return
 	}
 
-	metrics := manager.calculateMetrics(template.ID, runID, summary, insights)
-	additionalArtifacts, reportErr := generateScheduledExecutiveArtifacts(artifactPath, template, summary, insights, coverage)
+	metrics := manager.calculateMetrics(template.ID, runID, result.summary, result.insights)
+	additionalArtifacts, reportErr := generateScheduledExecutiveArtifacts(artifactPath, template, result.summary, result.insights, result.coverage)
 	if reportErr != nil {
 		manager.finishFailedRunWithArtifact(parent, runID, artifactPath, reportErr)
 		return
@@ -969,7 +965,7 @@ func (manager *AutomationManager) executeRun(parent context.Context, runID strin
 	// user's configured set of reports sent to delivery destinations.
 	trackedArtifacts := appendExtractionManifestArtifact(artifactPath, append([]string(nil), additionalArtifacts...))
 	manager.mu.Lock()
-	index = manager.runIndexLocked(runID)
+	index := manager.runIndexLocked(runID)
 	if index >= 0 {
 		manager.data.Runs[index].Status = "completed"
 		manager.data.Runs[index].CompletedAt = time.Now().UTC()

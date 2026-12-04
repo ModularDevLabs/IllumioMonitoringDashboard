@@ -22,7 +22,7 @@ import (
 const partialExtractionHelperScenarioEnv = "ILLUMIO_PARTIAL_EXTRACTION_HELPER_SCENARIO"
 
 func TestRunExtractionRetainsPartialResults(t *testing.T) {
-	for _, scenario := range []string{"one-failed-hour", "cancel-after-success", "deadline-after-success", "zero-row-success", "partial-name-collision", "all-failed"} {
+	for _, scenario := range []string{"one-failed-hour", "cancel-after-success", "deadline-after-success", "zero-row-success", "partial-name-collision", "all-failed", "capped-only"} {
 		scenario := scenario
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -128,7 +128,11 @@ func (fixture *partialExtractionPCE) createQuery(w http.ResponseWriter, r *http.
 		fixture.queries[queryID] = partialExtractionQuery{request: request, ordinal: fixture.nextQuery}
 		fixture.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
+		if fixture.scenario == "capped-only" {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"href": "/api/v2/orgs/1/traffic_flows/async_queries/" + queryID})
 		return
 	}
@@ -162,7 +166,11 @@ func (fixture *partialExtractionPCE) queryStatus(w http.ResponseWriter, r *http.
 		count = 0
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "matches_count": count, "flows_count": count})
+	matches := count
+	if fixture.scenario == "capped-only" {
+		matches = 220000
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "matches_count": matches, "flows_count": count})
 }
 
 func (fixture *partialExtractionPCE) downloadQuery(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +234,7 @@ func runPartialExtractionScenario(t *testing.T, scenario string) {
 		failureStart = ""
 	case "zero-row-success", "partial-name-collision":
 		chunkInterval = "12h"
-	case "all-failed":
+	case "all-failed", "capped-only":
 		chunkInterval = "24h"
 		failureStart = ""
 	case "one-failed-hour":
@@ -272,7 +280,8 @@ func runPartialExtractionScenario(t *testing.T, scenario string) {
 		}
 	}
 	resolved, runContext, err := beginExtractionWithContext(parent, Config{
-		ProfileName: "fixture", StartDate: "2026-03-01", EndDate: "2026-03-01", ChunkIntvl: chunkInterval,
+		KeepCappedRows: scenario == "capped-only",
+		ProfileName:    "fixture", StartDate: "2026-03-01", EndDate: "2026-03-01", ChunkIntvl: chunkInterval,
 		SavePath: outputDir, FileName: "traffic.csv", AnalysisPrimary: "env", AnalysisSecondary: "app", TrafficScope: trafficScopeBlocked,
 	})
 	if err != nil {
@@ -298,6 +307,12 @@ func runPartialExtractionScenario(t *testing.T, scenario string) {
 
 	status := partialExtractionStatus(t)
 	switch scenario {
+	case "capped-only":
+		assertCappedOnlyExtraction(t, status, fixture, outputDir)
+		windows := status["windowProgress"].(map[string]any)
+		if windows["cappedWindows"] != float64(2) || windows["partialChunks"] != float64(1) || windows["completeWindows"] != float64(0) || windows["missingWindows"] != float64(0) {
+			t.Fatalf("live progress double-counted a parent or claimed complete coverage: %#v", windows)
+		}
 	case "one-failed-hour":
 		assertPartialExtraction(t, status, outputDir, 24, 23, 1, 23, false)
 		fixture.assertOriginalAttempts(t, 24, failureStart)
@@ -396,6 +411,11 @@ func assertPartialExtraction(t *testing.T, status map[string]any, outputDir stri
 	}
 	if got := int(status["failedChunks"].(float64)); got != missing {
 		t.Fatalf("failed chunks = %d, want %d", got, missing)
+	}
+	windows := status["windowProgress"].(map[string]any)
+	if windows["completeWindows"] != float64(completed) || windows["partialChunks"] != float64(0) ||
+		windows["missingWindows"].(float64)+windows["unqueriedChunks"].(float64) != float64(missing) {
+		t.Fatalf("coverage counters disagree with the original outcomes: %#v", windows)
 	}
 	if message, _ := status["error"].(string); strings.TrimSpace(message) == "" {
 		t.Fatalf("partial status has no warning/error: %#v", status)
